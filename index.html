@@ -572,6 +572,14 @@
           <span>지우기</span>
         </button>
       </div>
+      <div class="filebox" style="margin-top:10px">
+        <input id="aud-url" type="text" spellcheck="false" autocomplete="off"
+               placeholder="창고 정리 자료(FoxScanner) 시트 주소" style="flex:1;min-width:220px;padding:9px 11px;border:1px solid var(--line,#d8d8d8);border-radius:8px;font-size:14px">
+        <button class="btn" id="btn-aud-load" type="button">불러오기</button>
+        <button class="btn ghost small" id="btn-aud-clear" type="button">지우기</button>
+      </div>
+      <p class="hint" style="margin:8px 0 0">FoxScanner 로 창고 정리를 한 박스는 <b>이 자료가 이깁니다.</b> 아직 안 찍은 박스만 위 엑셀에서 찾고, 그때는 박스번호 뒤에 <b>(옛)</b> 이 붙습니다. 열 때마다 최신으로 다시 읽습니다.</p>
+      <div class="status" id="aud-status" style="margin-top:8px">연결된 창고 정리 자료 없음</div>
       <div class="row" style="margin-top:12px">
         <button class="btn primary" id="btn-loc-skip" type="button">재고 자료 없이 진행 →</button>
         <span class="sub">박스번호 없이 수량 대조만 합니다. 나중에 언제든 연결할 수 있습니다.</span>
@@ -6154,6 +6162,219 @@ window.__qrcode = (typeof qrcode !== "undefined") ? qrcode : (typeof module !== 
   takeHandoff();          // 회사 시스템에서 넘어온 리스트가 있으면 받아 넣는다 (모든 동작이 붙은 뒤)
   // 이미 열려 있는 창에 리스트가 들어오는 경우 (주소만 바뀌고 다시 읽히지 않을 때)
   window.addEventListener("hashchange", function(){ takeHandoff(); });
+
+/* ============ 창고 정리 자료(FoxScanner 실사) 읽기 ============
+
+   창고를 새로 짜면서 박스 번호가 통째로 바뀌었다(a-3 → 4-4 같은 식).
+   그런데 이 앱은 옛 엑셀만 보고 있어서, 정리가 끝난 구역에서는 없는 박스를
+   가리킨다. 빈칸보다 나쁘다 — 직원이 엉뚱한 박스를 뒤지게 된다.
+
+   그래서 FoxScanner 가 쌓는 실사 시트를 함께 읽는다. 규칙은 하나다.
+     바코드가 실사에 있으면  → 실사 박스만 쓴다 (옛 엑셀은 버린다)
+     실사에 없으면          → 옛 엑셀을 쓰되 '(옛)' 을 붙여 구분한다
+
+   실사는 사람이 박스를 열어 전부 찍은 결과라 엑셀보다 늘 최신이다.
+   반대로 아직 안 찍은 박스는 엑셀이 유일한 단서라 버리지 않는다.         */
+(function(){
+  var AUD_URL_KEY = "audSheetUrl";
+  var AUD_ROWS_KEY = "audRowsCache";
+  var EMPTY_MARK = "-비움-";
+
+  var audRows = [], audFull = {}, audAt = 0;
+  /* 정리하면서 비워 낸 옛 박스들. 여기를 가리키는 엑셀 줄은 '그 자리엔 없다' 가 확실하다. */
+  var audEmpty = {};
+
+  function el(id){ return document.getElementById(id); }
+
+  /* ---------- CSV ---------- */
+  function csvRows(t){
+    t = String(t || "").replace(/^﻿/, "");
+    var head = t.split("\n")[0] || "";
+    var sep = head.split("\t").length > head.split(",").length ? "\t" : ",";
+    var rows = [], row = [], cell = "", q = false, i = 0;
+    while (i < t.length){
+      var c = t.charAt(i);
+      if (q){
+        if (c === '"'){ if (t.charAt(i+1) === '"'){ cell += '"'; i++; } else q = false; }
+        else cell += c;
+      }
+      else if (c === '"') q = true;
+      else if (c === sep){ row.push(cell); cell = ""; }
+      else if (c === "\n"){ row.push(cell); rows.push(row); row = []; cell = ""; }
+      else if (c !== "\r") cell += c;
+      i++;
+    }
+    if (cell !== "" || row.length){ row.push(cell); rows.push(row); }
+    return rows;
+  }
+
+  function audUrlOf(u){
+    var m = /\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/.exec(u || "");
+    if (!m) return u;
+    var gid = (/[#&?]gid=(\d+)/.exec(u) || [])[1] || "0";
+    return "https://docs.google.com/spreadsheets/d/" + m[1] + "/gviz/tq?tqx=out:csv&gid=" + gid;
+  }
+
+  /* 시트 열: 매장코드 / 박스번호 / 위치 / 바코드 / 수량 / 갱신 / 작업자 / 전산 / 방식 */
+  function parseAud(text){
+    var rows = csvRows(text);
+    if (!rows.length) return [];
+    var head = rows[0].map(function(h){ return String(h).trim(); });
+    var at = {};
+    head.forEach(function(h, i){
+      if (h === "매장코드" && at.store === undefined) at.store = i;
+      if (h === "박스번호" && at.box === undefined) at.box = i;
+      if (h === "위치"   && at.place === undefined) at.place = i;
+      if (h === "바코드" && at.bc === undefined) at.bc = i;
+    });
+    if (at.box === undefined || at.bc === undefined) throw new Error("시트에서 '박스번호' 또는 '바코드' 열을 못 찾았습니다");
+
+    var mine = "";
+    try{ if (typeof storeKey === "function") mine = String(storeKey() || "").toUpperCase(); }catch(e){}
+    var out = [], seen = {};
+    var empties = {};
+    for (var r = 1; r < rows.length; r++){
+      var v = rows[r];
+      if (!v) continue;
+      var bc = String(v[at.bc] || "").trim();
+      var box = String(v[at.box] || "").trim();
+      if (!bc || !box) continue;
+      if (bc === EMPTY_MARK){ empties[box] = 1; continue; }  /* 비운 박스 — 물건이 아니라 '여긴 비었다' 는 기록 */
+      if (at.store !== undefined && mine){
+        var sc = String(v[at.store] || "").trim().toUpperCase();
+        if (sc && sc !== mine) continue;                   /* 다른 매장 줄은 버린다 */
+      }
+      var k = bc.toUpperCase() + "\u0000" + box;
+      if (seen[k]) continue;
+      seen[k] = 1;
+      out.push({ barcode: bc, box: box, place: at.place !== undefined ? String(v[at.place] || "").trim() : "", gone: false, aud: true });
+    }
+    /* 비웠다가 다시 채운 박스가 있다(실제로 '92' 가 그렇다). 물건이 든 박스는
+       비었다고 하면 안 되니, 담긴 것이 하나라도 있으면 비움 목록에서 뺀다. */
+    out.forEach(function(r){ delete empties[r.box]; });
+    out.empties = empties;
+    return out;
+  }
+
+  function applyAud(list, quiet){
+    audRows = list || [];
+    audFull = {};
+    audEmpty = (list && list.empties) || {};
+    audRows.forEach(function(r){
+      var full = codeKeyNorm(r.barcode);
+      if (!full) return;
+      (audFull[full] = audFull[full] || []).push(r);
+    });
+    audAt = Date.now();
+    if (!quiet){
+      try{ store.set(AUD_ROWS_KEY, JSON.stringify({ rows: audRows, empties: audEmpty })); }catch(e){}
+    }
+    var nEmpty = Object.keys(audEmpty).length;
+    audSay(audRows.length
+      ? audRows.length + "건 · 박스 " + countBoxes() + "개" + (nEmpty ? " · 비운 박스 " + nEmpty + "개" : "")
+      : "연결된 창고 정리 자료 없음");
+    try{
+      if (!$("stage-work").hidden){
+        render();
+        if (typeof lastScanItem !== "undefined" && lastScanItem) showLoc(lastScanItem);
+      }
+    }catch(e){}
+  }
+
+  function reviveCache(v){
+    var o = JSON.parse(v);
+    if (Array.isArray(o)) return o;                 /* 예전 모양 */
+    var list = o.rows || [];
+    list.empties = o.empties || {};
+    return list;
+  }
+
+  function countBoxes(){
+    var b = {};
+    audRows.forEach(function(r){ b[r.box] = 1; });
+    return Object.keys(b).length;
+  }
+
+  function audSay(t, bad){
+    var s = el("aud-status");
+    if (!s) return;
+    s.textContent = t;
+    s.className = bad ? "status err" : "status";
+  }
+
+  function loadAud(u, quiet){
+    if (!u){ audSay("시트 주소를 넣어 주세요", 1); return; }
+    try{ store.set(AUD_URL_KEY, u); }catch(e){}
+    audSay("읽는 중…");
+    fetch(audUrlOf(u) + "&_=" + Date.now())
+      .then(function(r){ if (!r.ok) throw new Error("시트를 읽지 못했습니다 (" + r.status + ")"); return r.text(); })
+      .then(function(t){
+        if (/^\s*</.test(t)) throw new Error("시트가 비공개입니다 — 링크가 있는 사람이 볼 수 있게 바꿔 주세요");
+        applyAud(parseAud(t));
+      })
+      .catch(function(e){
+        audSay(e.message || "읽지 못했습니다", 1);
+        if (!quiet && !audRows.length){
+          /* 전에 읽어 둔 것이 있으면 그거라도 쓴다 — 없는 것보다 낫다 */
+          store.get(AUD_ROWS_KEY, function(v){
+            if (!v) return;
+            try{ applyAud(reviveCache(v), true); audSay("시트를 못 읽어 지난번 자료를 씁니다 (" + audRows.length + "건)", 1); }catch(e2){}
+          });
+        }
+      });
+  }
+
+  /* ---------- 조회를 가로챈다 ---------- */
+  var origBoxesOf = boxesOf;
+  boxesOf = function(code){
+    var n = codeKeyNorm(code);
+    var hit = n && audFull[n];
+    if (hit && hit.length) return { exact: hit, kin: [] };   /* 실사가 이긴다 */
+    var r = origBoxesOf(code);
+    if (!r || !audRows.length) return r;
+    /* 실사 자료를 쓰는 중이면, 옛 엑셀에서 온 박스는 믿을 수 없다고 표시한다 */
+    function mark(list){
+      return (list || []).map(function(x){
+        if (!x || x.aud || /\(옛\)/.test(String(x.box || ""))) return x;
+        var c = {};
+        for (var k in x) c[k] = x[k];
+        /* 그 박스를 이미 비웠다면 '옛 자료' 가 아니라 '거긴 비었다' 가 맞는 말이다 */
+        c.box = String(x.box || "") + (audEmpty[String(x.box || "").trim()] ? " (비움)" : " (옛)");
+        return c;
+      });
+    }
+    return { exact: mark(r.exact), kin: mark(r.kin) };
+  };
+
+  var origHasBoxInfo = hasBoxInfo;
+  hasBoxInfo = function(){ return audRows.length > 0 || origHasBoxInfo(); };
+
+  /* ---------- 화면 ---------- */
+  function wire(){
+    if (!el("btn-aud-load")) return;
+    el("btn-aud-load").addEventListener("click", function(){
+      loadAud((el("aud-url").value || "").trim());
+    });
+    el("btn-aud-clear").addEventListener("click", function(){
+      applyAud([]);
+      try{ store.del(AUD_URL_KEY); store.del(AUD_ROWS_KEY); }catch(e){}
+      el("aud-url").value = "";
+      audSay("연결된 창고 정리 자료 없음");
+    });
+    store.get(AUD_ROWS_KEY, function(v){
+      if (v){ try{ applyAud(reviveCache(v), true); }catch(e){} }
+      store.get(AUD_URL_KEY, function(u){
+        if (!u) return;
+        el("aud-url").value = u;
+        loadAud(u, true);                 /* 열 때마다 최신으로 다시 읽는다 */
+      });
+    });
+  }
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", wire);
+  else wire();
+})();
+
 })();
 </script>
 </body>
