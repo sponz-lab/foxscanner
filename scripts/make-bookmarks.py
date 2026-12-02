@@ -45,10 +45,16 @@ def main() -> int:
 
     app = site + "index.html"
     start = site + "start.html"
+    gaps = site + "결손찾기.html"
     if "__APP_URL__" not in bm_list:
         print("make-bookmarks: BM_LIST 에 __APP_URL__ 자리가 없습니다")
         return 1
     bm_list = bm_list.replace("__APP_URL__", app)
+
+    # 수급 확인은 전산 화면 위에서 도는 북마크릿이라 앱 주소가 필요 없다.
+    # 주석을 떼고 그대로 싣는다.
+    supply = (ROOT / "supplycheck.js").read_text(encoding="utf-8")
+    supply = re.sub(r"^\s*/\*.*?\*/\s*", "", supply, flags=re.S)
 
     doc = f"""<!DOCTYPE NETSCAPE-Bookmark-file-1>
 <!-- 입고 검수 북마크 모음. 크롬·엣지에서 '북마크 가져오기'로 한 번에 설치됩니다.
@@ -63,6 +69,8 @@ def main() -> int:
         <DT><A HREF="{html.escape(app)}">1. 검수 프로그램</A>
         <DT><A HREF="{html.escape(bookmarklet(bm_list))}">2. 리스트 가져오기</A>
         <DT><A HREF="{html.escape(bookmarklet(bm_return))}">3. 전산에 입력하기</A>
+        <DT><A HREF="{html.escape(gaps)}">4. 결손 찾기</A>
+        <DT><A HREF="{html.escape(bookmarklet(supply))}">5. 수급 확인</A>
     </DL><p>
 </DL><p>
 """

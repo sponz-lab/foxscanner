@@ -16,6 +16,7 @@ else
 fi
 
 cp index.html start.html config.js qrcode.js bookmarklets.js listgrab.js returnfill.js \
+   supplycheck.js 결손찾기.html \
    북마크모음.html 리스트가져오기_설치.html dist/
 cp deploy/_headers deploy/robots.txt dist/
 echo "dist/ 준비 완료: $(ls dist | wc -l)개 파일"
